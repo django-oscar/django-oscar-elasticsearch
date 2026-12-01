@@ -1,10 +1,15 @@
 import doctest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from time import sleep
+from django.conf import settings as django_settings
 from django.core.management import call_command
 from django.db import connection
-from django.test import TestCase
+from django.template import engines
+from django.test import override_settings
+from django.test import SimpleTestCase, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
@@ -17,6 +22,8 @@ from oscar.test.factories import (
 
 import oscar_elasticsearch.search.format
 import oscar_elasticsearch.search.utils
+from oscar_elasticsearch.search.checks import check_link_based_facet_templates
+from oscar_elasticsearch.search.facets import Facet
 from oscar_elasticsearch.search.views.base import log_ignored_facets
 
 Product = get_model("catalogue", "Product")
@@ -480,3 +487,201 @@ class TestFacetMissingFromIndex(TestCase):
             with self.assertNoLogs("oscar_elasticsearch.search.views.base"):
                 response = self.client.get(url + "?selected_facets=attrs.brand:acme")
             self.assertEqual(response.status_code, 200)
+
+
+class TestFacetRendering(SimpleTestCase):
+    """
+    Facets render as a GET form with checkboxes. The select/deselect urls on
+    the items are deprecated, but stay for templates that still render links.
+    """
+
+    path = "/search/?q=bikini&sort_by=title-asc&page=3&selected_facets=color:red&selected_facets=size:L"
+
+    def make_facet(self, path=None):
+        definition = {"name": "color", "label": "Color", "type": "term"}
+        buckets = [
+            {"key": "red", "doc_count": 2},
+            {"key": "blue", "doc_count": 1},
+        ]
+        return Facet(definition, buckets, buckets, path or self.path, ["red"])
+
+    def render(self, template, facet):
+        return (
+            engines["django"]
+            .from_string(template)
+            .render({"name": facet.name(), "items": facet.results()})
+        )
+
+    def test_form_params_keep_other_params_but_not_own_selection_or_page(self):
+        params = next(iter(self.make_facet().results())).form_params()
+        self.assertEqual(
+            sorted(params),
+            [
+                ("q", "bikini"),
+                ("selected_facets", "size:L"),
+                ("sort_by", "title-asc"),
+            ],
+        )
+
+    def test_facet_value(self):
+        items = {item.key: item for item in self.make_facet().results()}
+        self.assertEqual(items["red"].facet_value(), "color:red")
+
+    def test_facet_template_renders_form_without_links(self):
+        html = (
+            engines["django"]
+            .get_template("oscar/search/partials/facet.html")
+            .render(
+                {
+                    "name": "Color",
+                    "items": self.make_facet().results(),
+                }
+            )
+        )
+        self.assertIn('<form method="get"', html)
+        self.assertNotIn("<a ", html)
+        # oscar's ui.js navigates away on change for this class
+        self.assertNotIn("facet_checkbox", html)
+        self.assertIn('<input type="hidden" name="q" value="bikini"', html)
+        self.assertIn('name="selected_facets" value="size:L"', html)
+        # own selection is expressed by the checkboxes, not by hidden inputs
+        self.assertEqual(html.count('value="color:red"'), 1)
+        self.assertRegex(html, r'value="color:red"\s+checked')
+        self.assertNotRegex(html, r'value="color:blue"\s+checked')
+        self.assertNotIn("page", html)
+
+    def test_urls_still_work_for_link_based_templates(self):
+        # deprecated: a project overriding facet.html with links keeps working
+        with self.assertWarns(DeprecationWarning):
+            html = self.render(
+                "{% for item in items %}"
+                '<a href="{% if item.selected %}{{ item.deselect_url }}'
+                '{% else %}{{ item.select_url }}{% endif %}">{{ item }}</a>'
+                "{% endfor %}",
+                self.make_facet(),
+            )
+        # selected facet links to its removal, the other adds itself; paging resets
+        red, blue = html.split("</a>")[:2]
+        self.assertNotIn("color%3Ared", red)
+        self.assertIn("selected_facets=size%3AL", red)
+        self.assertIn("selected_facets=color%3Ablue", blue)
+        self.assertNotIn("page=", html)
+
+
+class TestFacetFormInViews(TestCase):
+    fixtures = [
+        "search/auth",
+        "catalogue/catalogue",
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        call_command("update_oscar_index")
+        super().setUpClass()
+
+    def setUp(self):
+        super().setUp()
+        update_index_products(Product.objects.values_list("id", flat=True))
+        sleep(3)
+
+    def test_search_page_facets_are_forms(self):
+        response = self.client.get(reverse("search:search") + "?q=bikini")
+        self.assertEqual(response.status_code, 200)
+        if response.context["has_facets"]:
+            self.assertContains(response, 'name="selected_facets"')
+            self.assertNotContains(response, 'rel="nofollow"')
+
+    def test_submitted_facet_form_filters_like_the_url(self):
+        url = reverse("catalogue:index")
+        response = self.client.get(url)
+        for facet in response.context_data["facet_data"].values():
+            item = next(iter(facet.results()))
+            via_form = self.client.get(url, {"selected_facets": item.facet_value()})
+            via_url = self.client.get(item.select_url())
+            self.assertEqual(
+                via_form.context_data["paginator"].count,
+                via_url.context_data["paginator"].count,
+            )
+
+    def test_selection_survives_selecting_in_another_facet(self):
+        # oscar's own catalogue/browse.html includes facet.html as well, with
+        # only name and items, every facet form has to keep the other selections.
+        url = reverse("catalogue:index")
+        response = self.client.get(url)
+        facets = list(response.context_data["facet_data"].values())
+        first, second = facets[0], facets[1]
+        selected = next(iter(first.results())).facet_value()
+        response = self.client.get(url, {"selected_facets": selected})
+        html = response.content.decode()
+        # second facet's form
+        form = html.split('onchange="this.submit()"')[2].split("</form>")[0]
+        self.assertIn(
+            '<input type="hidden" name="selected_facets" value="%s"' % selected, form
+        )
+        self.assertNotIn(next(iter(second.results())).facet_value() + '" checked', form)
+
+
+class TestLinkBasedFacetTemplatesCheck(SimpleTestCase):
+    def check_with_override(self, filename, content=None, **more_files):
+        with tempfile.TemporaryDirectory() as directory:
+            files = {filename: content, **more_files}
+            for name, text in files.items():
+                if text is None:
+                    continue
+                path = Path(directory, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            templates = [dict(t) for t in django_settings.TEMPLATES]
+            templates[0]["DIRS"] = [directory, *templates[0].get("DIRS", [])]
+            with override_settings(TEMPLATES=templates):
+                return check_link_based_facet_templates()
+
+    def test_default_templates_are_fine(self):
+        self.assertEqual(self.check_with_override("unused.html"), [])
+
+    def test_override_with_links_is_reported(self):
+        found = self.check_with_override(
+            "oscar/search/partials/facet.html",
+            '{% for item in items %}<a href="{{ item.select_url }}">{{ item }}</a>{% endfor %}',
+        )
+        self.assertEqual([w.id for w in found], ["oscar_elasticsearch.W001"])
+        self.assertIn("oscar/search/partials/facet.html", found[0].msg)
+        self.assertIn("select_url", found[0].msg)
+        self.assertIn("selected_facets", found[0].hint)
+
+    def test_included_and_extended_templates_are_followed(self):
+        found = self.check_with_override(
+            "oscar/search/results.html",
+            '{% extends "oscar/search/results.html" %}'
+            '{% block column_left %}{% include "shop/facets.html" %}{% endblock %}',
+            **{
+                "shop/facets.html": '{% include "shop/facet.html" %}',
+                "shop/facet.html": '{% if x %}<a href="{{ item.select_url }}">x</a>{% endif %}',
+            },
+        )
+        self.assertEqual(len(found), 1)
+        self.assertIn("shop/facet.html", found[0].msg)
+
+    def test_include_loops_do_not_hang(self):
+        found = self.check_with_override(
+            "oscar/search/results.html",
+            '{% include "shop/a.html" %}',
+            **{
+                "shop/a.html": '{% include "shop/b.html" %}',
+                "shop/b.html": '{% include "shop/a.html" %}{{ item.deselect_url }}',
+            },
+        )
+        self.assertEqual(len(found), 1)
+
+    def test_broken_template_does_not_break_the_check(self):
+        found = self.check_with_override(
+            "oscar/search/results.html", "{% load nonexistent_library %}"
+        )
+        self.assertEqual(found, [])
+
+    def test_override_without_links_is_fine(self):
+        found = self.check_with_override(
+            "oscar/search/results.html",
+            '{% extends "oscar/search/results.html" %}{% block title %}x{% endblock %}',
+        )
+        self.assertEqual(found, [])

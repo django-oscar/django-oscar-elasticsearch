@@ -1,3 +1,6 @@
+import warnings
+
+from django.http import QueryDict
 from django.utils.module_loading import import_string
 from django.utils.translation import gettext
 
@@ -151,13 +154,51 @@ class FacetBucketItem(object):
             return f"{self.formatter(self.key)!s}"
         return f"{self.key!s}"
 
+    def form_params(self):
+        """
+        Returns the query parameters of the current request as (name, value)
+        pairs, to render as hidden inputs in this facet's form.
+
+        A GET form replaces the entire query string when submitted. Without these
+        hidden inputs, checking a box would drop the search query, the sorting and
+        the selections made in other facets.
+
+        Two things are deliberately left out:
+        - This facet's own selected_facets: its checkboxes submit those, so
+          including them here would make unchecking a box have no effect.
+        - The page: changing a filter changes the results, so we start at page one.
+        """
+        own_prefix = "%s:" % self.facet
+        return [
+            (name, value)
+            for name, values in QueryDict(self.request_url.query()).lists()
+            if name != "page"
+            for value in values
+            if not (name == "selected_facets" and value.startswith(own_prefix))
+        ]
+
+    def facet_value(self):
+        return "%s:%s" % (self.facet, self.key)
+
     def select_url(self):
+        warnings.warn(
+            "FacetBucketItem.select_url is deprecated, facets are rendered as a "
+            "form with checkboxes named selected_facets, see facet_value.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         url = self.request_url.append_query_param(
             "selected_facets", "%s:%s" % (self.facet, self.key)
         )
         return strip_pagination(url)
 
     def deselect_url(self):
+        warnings.warn(
+            "FacetBucketItem.deselect_url is deprecated, facets are rendered as a "
+            "form with checkboxes named selected_facets, see facet_value.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         url = self.request_url.remove_query_param(
             "selected_facets", "%s:%s" % (self.facet, self.key)
         )
