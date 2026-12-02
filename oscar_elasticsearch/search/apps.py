@@ -22,6 +22,7 @@ class OscarElasticSearchConfig(SearchConfig):
             "search.views.search", "CatalogueAutoCompleteView"
         )
 
+        from . import checks  # noqa: F401 pylint: disable=C0415,W0611
         from .signal_handlers import register_signal_handlers
 
         register_signal_handlers()
