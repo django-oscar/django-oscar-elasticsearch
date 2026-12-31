@@ -134,16 +134,16 @@ class BaseSearchView(ListView):
                 for val in value:
                     if val.startswith("*-"):
                         ranges.append(
-                            {"range": {name: {"to": D(val.replace("*-", ""))}}}
+                            {"range": {name: {"lt": D(val.replace("*-", ""))}}}
                         )
                     elif val.endswith("-*"):
                         ranges.append(
-                            {"range": {name: {"from": D(val.replace("-*", ""))}}}
+                            {"range": {name: {"gte": D(val.replace("-*", ""))}}}
                         )
                     else:
                         from_, to = val.split("-")
                         ranges.append(
-                            {"range": {name: {"from": D(from_), "to": D(to)}}}
+                            {"range": {name: {"gte": D(from_), "lt": D(to)}}}
                         )
 
                 filters.append({"bool": {"should": ranges}})

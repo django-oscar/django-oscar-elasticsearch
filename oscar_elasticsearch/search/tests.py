@@ -1,6 +1,8 @@
 import doctest
 import tempfile
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from time import sleep
@@ -24,7 +26,7 @@ import oscar_elasticsearch.search.format
 import oscar_elasticsearch.search.utils
 from oscar_elasticsearch.search.checks import check_link_based_facet_templates
 from oscar_elasticsearch.search.facets import Facet
-from oscar_elasticsearch.search.views.base import log_ignored_facets
+from oscar_elasticsearch.search.views.base import BaseSearchView, log_ignored_facets
 
 Product = get_model("catalogue", "Product")
 Category = get_model("catalogue", "Category")
@@ -403,6 +405,22 @@ class TestBrowsableItems(TestCase):
 
         self.assertEqual(len(products), 2)
         self.assertFalse(any([product.structure == "child" for product in products]))
+
+
+class TestRangeFacetFilters(SimpleTestCase):
+    def test_range_filters_match_aggregation_boundaries(self):
+        view = BaseSearchView()
+        view.aggs_definitions = [{"name": "price", "type": "range"}]
+        view.form = SimpleNamespace(
+            selected_multi_facets={"price": ["*-10.25", "10.25-20", "20-*"]}
+        )
+
+        ranges = [
+            {"range": {"price": {"lt": Decimal("10.25")}}},
+            {"range": {"price": {"gte": Decimal("10.25"), "lt": Decimal("20")}}},
+            {"range": {"price": {"gte": Decimal("20")}}},
+        ]
+        self.assertEqual(view.get_facet_filters(), [{"bool": {"should": ranges}}])
 
 
 class TestUnknownFacets(TestCase):
